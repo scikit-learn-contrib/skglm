@@ -131,7 +131,7 @@ class WeightedQuadratic(BaseDatafit):
     ----------
     Xtwy : array, shape (n_features,)
         Pre-computed quantity used during the gradient evaluation.
-        Equal to ``X.T @ (samples_weights * y)``.
+        Equal to ``X.T @ (sample_weights * y)``.
     sample_weights : array, shape (n_samples,)
         Weights for each sample.
 
@@ -183,18 +183,19 @@ class WeightedQuadratic(BaseDatafit):
 
     def initialize_sparse(self, X_data, X_indptr, X_indices, y):
         n_features = len(X_indptr) - 1
-        self.Xty = np.zeros(n_features, dtype=X_data.dtype)
+        self.Xtwy = np.zeros(n_features, dtype=X_data.dtype)
 
         for j in range(n_features):
             xty = 0
             for idx in range(X_indptr[j], X_indptr[j + 1]):
                 xty += (X_data[idx] * self.sample_weights[X_indices[idx]]
                         * y[X_indices[idx]])
-            self.Xty[j] = xty
+            self.Xtwy[j] = xty
 
     def get_global_lipschitz(self, X, y):
         w_sum = self.sample_weights.sum()
-        return norm(X.T @ np.sqrt(self.sample_weights), ord=2) ** 2 / w_sum
+        weighted_X = np.sqrt(self.sample_weights)[:, None] * X
+        return norm(weighted_X, ord=2) ** 2 / w_sum
 
     def get_global_lipschitz_sparse(self, X_data, X_indptr, X_indices, y):
         return spectral_norm(
@@ -209,13 +210,22 @@ class WeightedQuadratic(BaseDatafit):
         return (X[:, j] @ (self.sample_weights * (Xw - y))) / self.sample_weights.sum()
 
     def gradient_scalar_sparse(self, X_data, X_indptr, X_indices, y, Xw, j):
-        XjTXw = 0.
+        return self._weighted_dot(X_data, X_indptr, X_indices, y, Xw, j) / (
+            self.sample_weights.sum())
+
+    def _weighted_dot(self, X_data, X_indptr, X_indices, y, Xw, j):
+        # Form residuals before summing to avoid cancellation between dot products.
+        result = 0.
         for i in range(X_indptr[j], X_indptr[j + 1]):
-            XjTXw += X_data[i] * self.sample_weights[X_indices[i]] * Xw[X_indices[i]]
-        return (XjTXw - self.Xty[j]) / self.sample_weights.sum()
+            row = X_indices[i]
+            result += X_data[i] * self.sample_weights[row] * (Xw[row] - y[row])
+        return result
 
     def gradient(self, X, y, Xw):
         return X.T @ (self.sample_weights * (Xw - y)) / self.sample_weights.sum()
+
+    def gradient_sparse(self, X_data, X_indptr, X_indices, y, Xw):
+        return self.full_grad_sparse(X_data, X_indptr, X_indices, y, Xw)
 
     def raw_grad(self, y, Xw):
         return (self.sample_weights * (Xw - y)) / self.sample_weights.sum()
@@ -226,13 +236,10 @@ class WeightedQuadratic(BaseDatafit):
     def full_grad_sparse(self, X_data, X_indptr, X_indices, y, Xw):
         n_features = X_indptr.shape[0] - 1
         grad = np.zeros(n_features, dtype=Xw.dtype)
+        w_sum = self.sample_weights.sum()
 
         for j in range(n_features):
-            XjTXw = 0.
-            for i in range(X_indptr[j], X_indptr[j + 1]):
-                XjTXw += (X_data[i] * self.sample_weights[X_indices[i]]
-                          * Xw[X_indices[i]])
-            grad[j] = (XjTXw - self.Xty[j]) / self.sample_weights.sum()
+            grad[j] = self._weighted_dot(X_data, X_indptr, X_indices, y, Xw, j) / w_sum
         return grad
 
     def intercept_update_step(self, y, Xw):

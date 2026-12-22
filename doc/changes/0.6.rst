@@ -3,6 +3,9 @@
 Version 0.6 (in progress)
 -------------------------
 
+- Corrected the dense FISTA step size for :class:`~skglm.datafits.WeightedQuadratic`
+  and fixed its sparse initialization and gradient computation.
+
 - Fixed zero-norm block proximal operators returning NaNs or raising a division
   by zero error in multi-task and group penalties.
 

@@ -4,11 +4,12 @@ import pytest
 
 from sklearn.linear_model import HuberRegressor
 from numpy.testing import assert_allclose, assert_array_less
+from scipy.sparse import csc_matrix
 
 from skglm.datafits import (Huber, Logistic, Poisson, Gamma, Cox, WeightedQuadratic,
                             Quadratic, QuadraticHessian)
 from skglm.penalties import L1, WeightedL1
-from skglm.solvers import AndersonCD, ProxNewton
+from skglm.solvers import AndersonCD, FISTA, ProxNewton
 from skglm import GeneralizedLinearEstimator
 from skglm.utils.data import make_correlated_data
 from skglm.utils.data import make_dummy_survival_data
@@ -260,6 +261,53 @@ def test_sample_weights(fit_intercept):
     # due to numerical errors the assert fails, but (inspecting the verbose output)
     # everything matches up to numerical precision errors in tol:
     # np.testing.assert_equal(n_iter, n_iter_overs)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_weighted_quadratic_fista(sparse):
+    # X.T @ sqrt(weights) vanishes, but the weighted Gram matrix is 16 * I.
+    X = np.array([[2., -2.], [-1., 1.], [1., 1.], [-1., -1.], [30., 12.]])
+    y = np.array([1., -4., -2., 2., -8.])
+    weights = np.array([1., 4., 4., 4., 0.])
+    datafit = WeightedQuadratic(weights)
+    if sparse:
+        X = csc_matrix(X)
+    else:
+        assert_allclose(datafit.get_global_lipschitz(X, y), 16 / 13)
+
+    # X.T @ (weights * y) = [2, -34]. Soft-threshold at alpha * sum(weights).
+    w, _, stop_crit = FISTA(tol=1e-10).solve(X, y, datafit, L1(4 / 13))
+    assert stop_crit < 1e-10
+    assert_allclose(w, [0., -30 / 16], atol=1e-10)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_weighted_quadratic_sparse_residual(dtype):
+    # Subtracting two weighted dot products would lose the unit residual.
+    X = csc_matrix([[1., 1.], [1., 0.]], dtype=dtype)
+    y = np.array([1e16, 1.], dtype=dtype)
+    Xw = X @ np.array([0., 1e16], dtype=dtype)
+    datafit = WeightedQuadratic(np.array([1., 3.], dtype=dtype))
+    args = X.data, X.indptr, X.indices, y
+    datafit.initialize_sparse(*args)
+    assert_allclose(datafit.full_grad_sparse(*args, Xw), [-0.75, 0.])
+    assert_allclose(datafit.gradient_scalar_sparse(*args, Xw, 0), -0.75)
+
+
+def test_weighted_quadratic_sparse_cd():
+    # Integer weights must agree with explicit row repetition, including
+    # an ignored observation and a column with no nonzero entries.
+    X = np.array([[1., 0., 3.], [2., 0., 0.], [0., 0., 1.], [-3., 0., 0.]])
+    y = np.array([1., 9., -2., 2.])
+    weights = np.array([3., 0., 1., 2.])
+    rows = np.repeat(np.arange(len(y)), weights.astype(int))
+    solver = AndersonCD(fit_intercept=False, tol=1e-10)
+    penalty = L1(0.05)
+    expected = solver.solve(X[rows], y[rows], Quadratic(), penalty)[0]
+    datafit = WeightedQuadratic(weights)
+    w, _, stop_crit = solver.solve(csc_matrix(X), y, datafit, penalty)
+    assert stop_crit < 1e-10
+    assert_allclose(w, expected, atol=1e-9)
 
 
 def test_HessianQuadratic():

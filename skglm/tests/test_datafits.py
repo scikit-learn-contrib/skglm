@@ -1,6 +1,7 @@
 import numpy as np
 import scipy.optimize
 import pytest
+from scipy import sparse
 
 from sklearn.linear_model import HuberRegressor
 from numpy.testing import assert_allclose, assert_array_less
@@ -12,6 +13,7 @@ from skglm.solvers import AndersonCD, ProxNewton
 from skglm import GeneralizedLinearEstimator
 from skglm.utils.data import make_correlated_data
 from skglm.utils.data import make_dummy_survival_data
+from skglm.utils.jit_compilation import compiled_clone
 
 
 @pytest.mark.parametrize('fit_intercept', [False, True])
@@ -129,6 +131,20 @@ def test_poisson():
     w_statsmodels = res.params
 
     assert_allclose(model.coef_, w_statsmodels, rtol=1e-4)
+
+
+def test_poisson_full_grad_sparse():
+    n_samples, n_features = 20, 10
+    rng = np.random.RandomState(0)
+    X = sparse.random(
+        n_samples, n_features, density=0.5, format="csc", random_state=rng)
+    y = rng.poisson(2., n_samples).astype(float)
+    Xw = X @ rng.randn(n_features)
+
+    df = compiled_clone(Poisson())
+    grad = df.full_grad_sparse(X.data, X.indptr, X.indices, y, Xw)
+
+    assert_allclose(grad, X.T @ (np.exp(Xw) - y) / n_samples)
 
 
 def test_gamma():

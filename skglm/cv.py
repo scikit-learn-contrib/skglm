@@ -2,7 +2,7 @@ import numpy as np
 from joblib import Parallel, delayed
 from skglm.datafits import Logistic, QuadraticSVC
 from skglm.estimators import GeneralizedLinearEstimator
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import KFold, PredefinedSplit, StratifiedKFold
 from sklearn.metrics import accuracy_score, mean_squared_error
 
 
@@ -120,21 +120,23 @@ class GeneralizedLinearEstimatorCV(GeneralizedLinearEstimator):
             y_pred = est.predict(X[test])
             return est.coef_, est.intercept_, self._score(y[test], y_pred)
 
+        # Keep scores and warm starts aligned by fold even when random_state is None.
+        is_classif = isinstance(self.datafit, (Logistic, QuadraticSVC))
+        splitter = StratifiedKFold if is_classif else KFold
+        kf = splitter(n_splits=self.cv, shuffle=True, random_state=self.random_state)
+        # Store one fold ID per sample instead of retaining every training index.
+        test_fold = np.empty(n_samples, dtype=int)
+        for k, (_, test) in enumerate(kf.split(X, y)):
+            test_fold[test] = k
+        splits = PredefinedSplit(test_fold)
+
         for idx_ratio, l1_ratio in enumerate(l1_ratios):
             warm_start = [None] * self.cv
 
             for idx_alpha, alpha in enumerate(alphas):
-                if isinstance(self.datafit, (Logistic, QuadraticSVC)):
-                    kf = StratifiedKFold(n_splits=self.cv, shuffle=True,
-                                         random_state=self.random_state)
-                    split_iter = kf.split(np.arange(n_samples), y)
-                else:
-                    kf = KFold(n_splits=self.cv, shuffle=True,
-                               random_state=self.random_state)
-                    split_iter = kf.split(np.arange(n_samples))
                 fold_result = Parallel(self.n_jobs)(
                     delayed(_solve_fold)(k, tr, te, alpha, l1_ratio, warm_start[k])
-                    for k, (tr, te) in enumerate(split_iter)
+                    for k, (tr, te) in enumerate(splits.split())
                 )
 
                 for k, (coef_fold, intercept_fold, loss_fold) in enumerate(fold_result):

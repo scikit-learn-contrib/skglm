@@ -3,6 +3,9 @@
 Version 0.6 (in progress)
 -------------------------
 
+- Fixed ``GeneralizedLinearEstimatorCV`` reshuffling folds between parameter
+  combinations when ``random_state=None``.
+
 - Fixed zero-norm block proximal operators returning NaNs or raising a division
   by zero error in multi-task and group penalties.
 

@@ -9,6 +9,19 @@ from skglm.cv import GeneralizedLinearEstimatorCV
 import pytest
 
 
+def test_cv_reuses_folds_across_candidates():
+    """Compare all candidates on the same folds even without a random seed."""
+    X, y = make_regression(n_samples=40, n_features=4, random_state=0)
+    # All penalties are large enough to give the same intercept-only fit per fold.
+    model = GeneralizedLinearEstimatorCV(
+        Quadratic(), L1_plus_L2(0.1, 0.5), AndersonCD(),
+        alphas=[1e5, 1e6], l1_ratio=[0.2, 0.8]
+    ).fit(X, y)
+
+    for scores in model.scores_path_.reshape(-1, model.cv):
+        np.testing.assert_allclose(scores, model.scores_path_[0, 0])
+
+
 @pytest.mark.parametrize("n_samples,n_features,noise",
                          [(100, 10, 0.1), (100, 500, 0.2), (100, 500, 0.3)])
 def test_elasticnet_cv_matches_sklearn(n_samples, n_features, noise):

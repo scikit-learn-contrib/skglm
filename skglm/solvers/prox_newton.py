@@ -12,6 +12,7 @@ from skglm.utils.sparse_ops import _sparse_xj_dot
 EPS_TOL = 0.3
 MAX_CD_ITER = 20
 MAX_BACKTRACK_ITER = 20
+SUFFICIENT_DECREASE = 1e-4
 
 
 class ProxNewton(BaseSolver):
@@ -183,7 +184,7 @@ class ProxNewton(BaseSolver):
                 stop_crit_in = np.max(opt_in)
 
                 if max(self.verbose-1, 0):
-                    p_obj = datafit.value(y, w, Xw) + penalty.value(w)
+                    p_obj = datafit.value(y, w, Xw) + penalty.value(w[:n_features])
                     print(
                         "PN iteration {}: {:.10f}, ".format(pn_iter+1, p_obj) +
                         "stopping crit in: {:.2e}".format(stop_crit_in)
@@ -194,7 +195,7 @@ class ProxNewton(BaseSolver):
                         print("Early exit")
                     break
 
-            p_obj = datafit.value(y, w, Xw) + penalty.value(w)
+            p_obj = datafit.value(y, w, Xw) + penalty.value(w[:n_features])
             p_objs_out.append(p_obj)
         else:
             warnings.warn(
@@ -365,82 +366,151 @@ def _descent_direction_s(X_data, X_indptr, X_indices, y, w_epoch,
 @njit
 def _backtrack_line_search(X, y, w, Xw, fit_intercept, datafit, penalty, delta_w_ws,
                            X_delta_w_ws, ws):
-    # 1) find step in [0, 1] such that:
-    #   penalty(w + step * delta_w) - penalty(w) +
-    #   step * \nabla datafit(w + step * delta_w) @ delta_w < 0
-    # ref: https://www.di.ens.fr/~aspremon/PDF/ENSAE/Newton.pdf
+    # 1) find step in (0, 1] satisfying an Armijo sufficient-decrease condition on
+    #   the full objective:
+    #     datafit(w + step * delta_w) + penalty(w + step * delta_w)
+    #       <= datafit(w) + penalty(w) + sigma * step * model_change
+    #   where model_change = Q(delta_w) - Q(0) <= 0 is the quadratic-model change at
+    #   step = 1. Checking the true objective works for both convex and non-convex
+    #   penalties (e.g. L0_5, L2_3, MCP, SCAD).
     # 2) inplace update of w and Xw and return grad_ws of the last w and Xw
-    step, prev_step = 1., 0.
+    step = 1.
     n_features = X.shape[1]
     ws_intercept = np.append(ws, -1) if fit_intercept else ws
-    # TODO: could be improved by passing in w[ws]
+    old_w_ws = w[ws_intercept].copy()
+    old_Xw = Xw.copy()
+
     old_penalty_val = penalty.value(w[:n_features])
+    old_obj = datafit.value(y, w[:n_features], Xw) + old_penalty_val
+
+    # Directional derivative and curvature of the datafit quadratic model;
+    # X_delta_w_ws already includes the intercept update when fit_intercept=True.
+    raw_grad = datafit.raw_grad(y, Xw)
+    raw_hess = datafit.raw_hessian(y, Xw)
+    quad_model_datafit = (
+        np.sum(raw_grad * X_delta_w_ws)
+        + 0.5 * np.sum(raw_hess * (X_delta_w_ws ** 2))
+    )
+
+    eps = np.finfo(X.dtype).eps
+    roundoff_tol = 10. * eps * max(1., np.abs(old_obj))
+    model_change = 0.
+    best_step = 0.
+    best_obj = old_obj
 
     # try step = 1, 1/2, 1/4, ...
     for _ in range(MAX_BACKTRACK_ITER):
-        w[ws_intercept] += (step - prev_step) * delta_w_ws
-        Xw += (step - prev_step) * X_delta_w_ws
+        w[ws_intercept] = old_w_ws + step * delta_w_ws
+        Xw[:] = old_Xw + step * X_delta_w_ws
 
-        grad_ws = _construct_grad(X, y, w[:n_features], Xw, datafit, ws)
-        # TODO: could be improved by passing in w[ws]
-        stop_crit = penalty.value(w[:n_features]) - old_penalty_val
+        new_penalty_val = penalty.value(w[:n_features])
+        new_obj = datafit.value(y, w[:n_features], Xw) + new_penalty_val
 
-        # it is mandatory to split the two operations, otherwise numba raises an error
-        # cf. https://github.com/numba/numba/issues/9025
-        dot = grad_ws @ delta_w_ws[:len(ws)]
-        stop_crit += step * dot
+        if step == 1.:
+            model_change = min(
+                0., quad_model_datafit + new_penalty_val - old_penalty_val
+            )
 
-        if fit_intercept:
-            stop_crit += step * delta_w_ws[-1] * np.sum(datafit.raw_grad(y, Xw))
+        if new_obj < best_obj:
+            best_obj = new_obj
+            best_step = step
 
-        if stop_crit < 0:
+        if new_obj <= old_obj + SUFFICIENT_DECREASE * step * model_change:
             break
-        else:
-            prev_step = step
-            step /= 2
-    else:
-        pass
-        # TODO this case is not handled yet
 
-    return grad_ws
+        # Near machine precision, objective differences lose significant digits;
+        # fall back to the gradient-based check when changes are within roundoff.
+        if (
+            np.abs(new_obj - old_obj) <= roundoff_tol
+            and np.abs(model_change) <= roundoff_tol
+        ):
+            grad_ws = _construct_grad(X, y, w[:n_features], Xw, datafit, ws)
+            # it is mandatory to split the two operations, otherwise numba raises
+            # an error; cf. https://github.com/numba/numba/issues/9025
+            dot = grad_ws @ delta_w_ws[:len(ws)]
+            grad_crit = new_penalty_val - old_penalty_val + step * dot
+            if fit_intercept:
+                grad_crit += step * delta_w_ws[-1] * np.sum(datafit.raw_grad(y, Xw))
+            if grad_crit <= 0.:
+                return grad_ws
+
+        step /= 2.
+    else:
+        w[ws_intercept] = old_w_ws + best_step * delta_w_ws
+        Xw[:] = old_Xw + best_step * X_delta_w_ws
+
+    return _construct_grad(X, y, w[:n_features], Xw, datafit, ws)
 
 
 # sparse version of _backtrack_line_search
 @njit
 def _backtrack_line_search_s(X_data, X_indptr, X_indices, y, w, Xw, fit_intercept,
                              datafit, penalty, delta_w_ws, X_delta_w_ws, ws):
-    step, prev_step = 1., 0.
+    step = 1.
     n_features = len(X_indptr) - 1
     ws_intercept = np.append(ws, -1) if fit_intercept else ws
-    # TODO: could be improved by passing in w[ws]
+    old_w_ws = w[ws_intercept].copy()
+    old_Xw = Xw.copy()
+
     old_penalty_val = penalty.value(w[:n_features])
+    old_obj = datafit.value(y, w[:n_features], Xw) + old_penalty_val
+
+    raw_grad = datafit.raw_grad(y, Xw)
+    raw_hess = datafit.raw_hessian(y, Xw)
+    quad_model_datafit = (
+        np.sum(raw_grad * X_delta_w_ws)
+        + 0.5 * np.sum(raw_hess * (X_delta_w_ws ** 2))
+    )
+
+    eps = np.finfo(X_data.dtype).eps
+    roundoff_tol = 10. * eps * max(1., np.abs(old_obj))
+    model_change = 0.
+    best_step = 0.
+    best_obj = old_obj
 
     for _ in range(MAX_BACKTRACK_ITER):
-        w[ws_intercept] += (step - prev_step) * delta_w_ws
-        Xw += (step - prev_step) * X_delta_w_ws
+        w[ws_intercept] = old_w_ws + step * delta_w_ws
+        Xw[:] = old_Xw + step * X_delta_w_ws
 
-        grad_ws = _construct_grad_sparse(X_data, X_indptr, X_indices,
-                                         y, w[:n_features], Xw, datafit, ws)
-        # TODO: could be improved by passing in w[ws]
-        stop_crit = penalty.value(w[:n_features]) - old_penalty_val
+        new_penalty_val = penalty.value(w[:n_features])
+        new_obj = datafit.value(y, w[:n_features], Xw) + new_penalty_val
 
-        # it is mandatory to split the two operations, otherwise numba raises an error
-        # cf. https://github.com/numba/numba/issues/9025
-        dot = grad_ws.T @ delta_w_ws[:len(ws)]
-        stop_crit += step * dot
+        if step == 1.:
+            model_change = min(
+                0., quad_model_datafit + new_penalty_val - old_penalty_val
+            )
 
-        if fit_intercept:
-            stop_crit += step * delta_w_ws[-1] * np.sum(datafit.raw_grad(y, Xw))
+        if new_obj < best_obj:
+            best_obj = new_obj
+            best_step = step
 
-        if stop_crit < 0:
+        if new_obj <= old_obj + SUFFICIENT_DECREASE * step * model_change:
             break
-        else:
-            prev_step = step
-            step /= 2
-    else:
-        pass  # TODO
 
-    return grad_ws
+        if (
+            np.abs(new_obj - old_obj) <= roundoff_tol
+            and np.abs(model_change) <= roundoff_tol
+        ):
+            grad_ws = _construct_grad_sparse(
+                X_data, X_indptr, X_indices, y, w[:n_features], Xw, datafit, ws
+            )
+            # it is mandatory to split the two operations, otherwise numba raises
+            # an error; cf. https://github.com/numba/numba/issues/9025
+            dot = grad_ws.T @ delta_w_ws[:len(ws)]
+            grad_crit = new_penalty_val - old_penalty_val + step * dot
+            if fit_intercept:
+                grad_crit += step * delta_w_ws[-1] * np.sum(datafit.raw_grad(y, Xw))
+            if grad_crit <= 0.:
+                return grad_ws
+
+        step /= 2.
+    else:
+        w[ws_intercept] = old_w_ws + best_step * delta_w_ws
+        Xw[:] = old_Xw + best_step * X_delta_w_ws
+
+    return _construct_grad_sparse(
+        X_data, X_indptr, X_indices, y, w[:n_features], Xw, datafit, ws
+    )
 
 
 @njit

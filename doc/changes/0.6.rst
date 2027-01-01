@@ -3,6 +3,10 @@
 Version 0.6 (in progress)
 -------------------------
 
+- Fixed :class:`skglm.solvers.ProxNewton` backtracking line search to use an
+  objective-based Armijo sufficient-decrease criterion so it converges reliably
+  with non-convex penalties such as :class:`skglm.penalties.L0_5`.
+
 - Fixed zero-norm block proximal operators returning NaNs or raising a division
   by zero error in multi-task and group penalties.
 
